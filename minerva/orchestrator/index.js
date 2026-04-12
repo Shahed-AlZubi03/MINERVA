@@ -1,116 +1,453 @@
 'use strict';
 
 require('dotenv').config();
+const EventEmitter = require('events');
 
 /**
  * orchestrator/index.js
- * Paperclip orchestrator — wires together the foundation layer,
- * the message bus, persistent memory, and all registered agents.
+ * MINERVA — singleton orchestrator class.
  *
- * Lifecycle:
- *   1. init()      — boots the orchestrator (call once at startup)
- *   2. dispatch()  — routes an incoming signal through the pipeline
- *   3. shutdown()  — graceful teardown
+ * Wires all 7 capability modules via an EventEmitter message bus.
+ * Capabilities NEVER call each other directly; all cross-capability
+ * communication flows through events emitted on the MINERVA instance.
  */
 
-const router        = require('./taskRouter');
-const memory        = require('./memoryManager');
+// Foundation layer
 const signalStore   = require('../foundation/signalStore');
-const pipeline      = require('../foundation/bilingualPipeline');
-const { scoreConfidence } = require('../foundation/confidenceScorer');
-const { applyGuardrails } = require('../foundation/guardrails');
+const memory        = require('./memoryManager');
+const reviewQueue   = require('./humanReviewQueue');
+const { getAll: getAllEntities } = require('../foundation/entityRegistry');
+
+// Capabilities
+const s1 = require('../capabilities/s1-citizen-voice/index');
+const s2 = require('../capabilities/s2-service-friction/index');
+const s3 = require('../capabilities/s3-readiness/index');
+const s4 = require('../capabilities/s4-policy/index');
+const s5 = require('../capabilities/s5-reform/index');
+const s6 = require('../capabilities/s6-morning-brief/index');
+const s7 = require('../capabilities/s7-cos-package/index');
 
 // ---------------------------------------------------------------------------
-// Built-in system agent: "logger"
-// Captures every bus message for audit purposes.
+// Routing table: signal.type → handler
 // ---------------------------------------------------------------------------
-router.subscribe('logger', (msg) => {
-  console.log(`[BUS] [${msg.timestamp}] ${msg.from} → ${msg.to} | ${msg.type}`);
-});
+const SIGNAL_TYPE_MAP = {
+  'citizen-feedback': 'citizen-feedback',
+  'reform-initiative': 'reform-initiative',
+  'policy-query': 'policy-query',
+  'manual-task': 'manual-task',
+};
 
 // ---------------------------------------------------------------------------
-// Public API
+// MINERVA class
 // ---------------------------------------------------------------------------
 
-/**
- * Boots the orchestrator.
- * Capabilities registered in minerva/capabilities/ should be loaded here
- * in later sprints, e.g.:
- *   const policyAgent = require('../capabilities/policyAgent');
- *   policyAgent.register(router, memory);
- */
-function init() {
-  console.log('[MINERVA] Orchestrator initialised.');
-  memory.remember('system:boot', new Date().toISOString());
-  router.broadcast({ type: 'SYSTEM_BOOT', from: 'orchestrator' });
+class MINERVA extends EventEmitter {
+  constructor() {
+    super();
+    // Raise EventEmitter limit — we wire many bus listeners per instance
+    this.setMaxListeners(50);
+
+    this._lastBriefTimestamp = null;
+    this._openTaskIds        = new Set();
+
+    // Stale-context flags for context-sensitive capabilities
+    this._contextStale = { s4: true, s5: true, s6: true };
+
+    // Handle for the daily brief scheduler so we can clear it on shutdown
+    this._scheduleTimer = null;
+
+    this._setupBus();
+    this._scheduleMorningBrief();
+  }
+
+  // -------------------------------------------------------------------------
+  // Message bus wiring
+  // -------------------------------------------------------------------------
+
+  _setupBus() {
+    // Rule 1: When S1 completes → auto-trigger S2 analysis
+    this.on('citizen-voice:complete', async (s1Output) => {
+      if (!s1Output || s1Output.flagged) return;
+      try {
+        const s2Result = await s2.analyzeFriction(s1Output);
+        if (s2Result && !s2Result.flagged) {
+          this.emit('service-friction:complete', s2Result);
+        }
+      } catch (err) {
+        console.error('[MINERVA BUS] S2 auto-trigger failed:', err.message);
+      }
+    });
+
+    // Rule 2: Reform Genome update → invalidate S4 and S5 cached context
+    this.on('genome:updated', ({ entityId }) => {
+      this._contextStale.s4 = true;
+      this._contextStale.s5 = true;
+      console.log(`[MINERVA BUS] genome:updated for ${entityId} — S4/S5 context invalidated`);
+    });
+
+    // Rule 3: Any S1–S5 completion marks S6 context stale
+    for (const evt of [
+      'citizen-voice:complete',
+      'service-friction:complete',
+      'readiness:complete',
+      'policy:complete',
+      'reform:complete',
+    ]) {
+      this.on(evt, () => {
+        this._contextStale.s6 = true;
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Scheduled morning brief (07:00 Amman = 04:00 UTC)
+  // -------------------------------------------------------------------------
+
+  _scheduleMorningBrief() {
+    const BRIEF_UTC_HOUR = 4;
+    const BRIEF_UTC_MIN  = 0;
+
+    const msUntilNext = () => {
+      const now  = new Date();
+      const next = new Date();
+      next.setUTCHours(BRIEF_UTC_HOUR, BRIEF_UTC_MIN, 0, 0);
+      if (next <= now) next.setUTCDate(next.getUTCDate() + 1);
+      return next - now;
+    };
+
+    const loop = () => {
+      this._scheduleTimer = setTimeout(async () => {
+        try {
+          await this.morningBrief();
+        } catch (err) {
+          console.error('[MINERVA] Scheduled morning brief failed:', err.message);
+        }
+        loop();
+      }, msUntilNext());
+    };
+
+    loop();
+    const hrsUntil = (msUntilNext() / 3_600_000).toFixed(2);
+    console.log(
+      `[MINERVA] Morning brief scheduled — next run in ~${hrsUntil}h (07:00 Amman / 04:00 UTC)`
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Flagged-output helper
+  // -------------------------------------------------------------------------
+
+  /**
+   * Returns a pending-review envelope if a pipeline result is flagged,
+   * otherwise returns null.
+   *
+   * @param {object|null} result
+   * @returns {{ status: 'pending-review', queueId: string }|null}
+   */
+  _pendingReview(result) {
+    if (result && result.flagged) {
+      return {
+        status:  'pending-review',
+        queueId: result.reviewQueueId || 'unknown',
+      };
+    }
+    return null;
+  }
+
+  // -------------------------------------------------------------------------
+  // boot()
+  // -------------------------------------------------------------------------
+
+  async boot() {
+    console.log('[MINERVA] Booting system...');
+
+    if (!process.env.ANTHROPIC_API_KEY) {
+      console.warn('[MINERVA] WARNING: ANTHROPIC_API_KEY not set — API pipeline calls will fail');
+    }
+
+    // Signal store connectivity
+    try {
+      signalStore.queryRecent(1);
+      console.log('[MINERVA] Signal store: OK');
+    } catch (err) {
+      throw new Error(`[MINERVA] Signal store connectivity failed: ${err.message}`);
+    }
+
+    // Memory store
+    try {
+      memory.remember('system:boot', new Date().toISOString());
+      console.log('[MINERVA] Memory store: OK');
+    } catch (err) {
+      throw new Error(`[MINERVA] Memory store failed: ${err.message}`);
+    }
+
+    // Entity registry
+    const entities = getAllEntities();
+    console.log(`[MINERVA] Entity registry: ${entities.length} entities loaded`);
+
+    // Capability export checks
+    const checks = [
+      ['S1', () => typeof s1.processSignalBatch    === 'function'],
+      ['S2', () => typeof s2.analyzeFriction        === 'function'],
+      ['S3', () => typeof s3.scoreEntity            === 'function'],
+      ['S4', () => typeof s4.shadowMinister         === 'function'],
+      ['S5', () => typeof s5.processReformInitiative === 'function'],
+      ['S6', () => typeof s6.generateMorningBrief   === 'function'],
+      ['S7', () => typeof s7.getDailyPackage        === 'function'],
+    ];
+
+    for (const [name, check] of checks) {
+      if (!check()) throw new Error(`[MINERVA] Capability ${name} failed export check`);
+      console.log(`[MINERVA] Capability ${name}: OK`);
+    }
+
+    // Restore last brief timestamp from persistent memory
+    this._lastBriefTimestamp = memory.recall('brief:last') || null;
+
+    console.log('[MINERVA ONLINE]');
+    this.emit('system:boot', { timestamp: new Date().toISOString() });
+  }
+
+  // -------------------------------------------------------------------------
+  // processIncoming(signal)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Routes an incoming signal to the correct capability and persists it.
+   *
+   * @param {{
+   *   type: 'citizen-feedback'|'reform-initiative'|'policy-query'|'manual-task',
+   *   raw_text: string,
+   *   source?: string,
+   *   credibility_score?: number
+   * }} signal
+   * @returns {Promise<object>}
+   */
+  async processIncoming(signal) {
+    if (!signal || !signal.type) {
+      throw new Error('processIncoming: signal must have a type field');
+    }
+    if (!signal.raw_text && !SIGNAL_TYPE_MAP[signal.type]) {
+      throw new Error(`processIncoming: unknown signal type "${signal.type}"`);
+    }
+
+    const rawText = signal.raw_text || JSON.stringify(signal);
+
+    // Persist every incoming signal before routing
+    const signal_id = signalStore.insertSignal({
+      source:            signal.source || 'incoming',
+      raw_text:          rawText,
+      language:          /[\u0600-\u06FF]/.test(rawText) ? 'ar' : 'en',
+      credibility_score: signal.credibility_score || 0.5,
+      capability_tag:    signal.type,
+    });
+
+    let result;
+
+    switch (signal.type) {
+      case 'citizen-feedback': {
+        result = await s1.processSignalBatch([rawText]);
+        const pr = this._pendingReview(result);
+        if (pr) return pr;
+        if (result) this.emit('citizen-voice:complete', result);
+        break;
+      }
+
+      case 'reform-initiative': {
+        result = await s5.processReformInitiative(signal);
+        const pr = this._pendingReview(result);
+        if (pr) return pr;
+        if (result) this.emit('reform:complete', result);
+        break;
+      }
+
+      case 'policy-query': {
+        result = await s4.shadowMinister(rawText, null);
+        const pr = this._pendingReview(result);
+        if (pr) return pr;
+        if (result) this.emit('policy:complete', result);
+        break;
+      }
+
+      case 'manual-task': {
+        result = await s7.processManualTask(signal);
+        if (result && result.taskId) this._openTaskIds.add(result.taskId);
+        break;
+      }
+
+      default:
+        result = { status: 'unrouted', type: signal.type, signal_id };
+    }
+
+    return { signal_id, result };
+  }
+
+  // -------------------------------------------------------------------------
+  // morningBrief()
+  // -------------------------------------------------------------------------
+
+  /**
+   * Collects context from S1-S3, generates the morning brief via S6,
+   * then assembles the COS daily package via S7.
+   *
+   * @returns {Promise<{ brief: object, cosPackage: object }|{ status: 'pending-review', queueId: string }>}
+   */
+  async morningBrief() {
+    console.log('[MINERVA] Generating morning brief...');
+
+    let citizenVoice = null, serviceFriction = null, readiness = null;
+
+    try {
+      citizenVoice = await s1.getLatestBrief();
+      if (citizenVoice && !citizenVoice.flagged) {
+        this.emit('citizen-voice:complete', citizenVoice);
+      }
+    } catch (err) {
+      console.warn('[MINERVA] morningBrief: S1 unavailable —', err.message);
+    }
+
+    // S2 is driven by the bus: the 'citizen-voice:complete' event above will
+    // trigger S2 automatically. For the brief we also fetch S2 directly so
+    // we have it synchronously within this call.
+    try {
+      if (citizenVoice && !citizenVoice.flagged) {
+        serviceFriction = await s2.analyzeFriction(citizenVoice);
+        if (serviceFriction && !serviceFriction.flagged) {
+          this.emit('service-friction:complete', serviceFriction);
+        }
+      }
+    } catch (err) {
+      console.warn('[MINERVA] morningBrief: S2 unavailable —', err.message);
+    }
+
+    try {
+      readiness = await s3.getReadinessReport();
+      if (readiness && !readiness.flagged) {
+        this.emit('readiness:complete', readiness);
+      }
+    } catch (err) {
+      console.warn('[MINERVA] morningBrief: S3 unavailable —', err.message);
+    }
+
+    // Generate brief via S6 (pure composition — no API call)
+    const brief = s6.generateMorningBrief({ citizenVoice, serviceFriction, readiness });
+
+    // Assemble COS package via S7 (stub)
+    const cosPackage = await s7.getDailyPackage(brief);
+
+    // Record timestamp in memory
+    const timestamp = new Date().toISOString();
+    this._lastBriefTimestamp = timestamp;
+    memory.remember('brief:last', timestamp);
+    this._contextStale.s6 = false;
+
+    this.emit('morning-brief:complete', { brief, cosPackage });
+    return { brief, cosPackage };
+  }
+
+  // -------------------------------------------------------------------------
+  // shadowMinister(decision)
+  // -------------------------------------------------------------------------
+
+  /**
+   * Runs the S4 Policy Advisor with full context auto-fetched from S2 and S3.
+   *
+   * @param {string} decision
+   * @returns {Promise<object>}
+   */
+  async shadowMinister(decision) {
+    if (!decision || typeof decision !== 'string') {
+      throw new Error('shadowMinister: decision must be a non-empty string');
+    }
+
+    let frictionContext = null, readinessContext = null;
+
+    try {
+      const r = await s2.getLatestFrictionReport();
+      if (r && !r.flagged) frictionContext = r;
+    } catch (err) {
+      console.warn('[MINERVA] shadowMinister: S2 context unavailable —', err.message);
+    }
+
+    try {
+      const r = await s3.getReadinessReport();
+      if (r && !r.flagged) readinessContext = r;
+    } catch (err) {
+      console.warn('[MINERVA] shadowMinister: S3 context unavailable —', err.message);
+    }
+
+    const context = {
+      friction:  frictionContext,
+      readiness: readinessContext,
+      timestamp: new Date().toISOString(),
+    };
+
+    const result = await s4.shadowMinister(decision, context);
+
+    const pr = this._pendingReview(result);
+    if (pr) return pr;
+
+    return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // getSystemStatus()
+  // -------------------------------------------------------------------------
+
+  /**
+   * Returns a health snapshot of all 7 capabilities and supporting infrastructure.
+   *
+   * @returns {Promise<object>}
+   */
+  async getSystemStatus() {
+    let signalCount = 0;
+    try {
+      // queryRecent(24 * 365) counts all signals within the last year — sufficient for status
+      signalCount = signalStore.queryRecent(24 * 365).length;
+    } catch {
+      // DB not yet initialised — return 0
+    }
+
+    return {
+      online:       true,
+      timestamp:    new Date().toISOString(),
+      lastBriefAt:  this._lastBriefTimestamp || memory.recall('brief:last') || null,
+      openTasks:    this._openTaskIds.size,
+      signalCount,
+      humanReviewQueue: reviewQueue.size(),
+      contextStale:     { ...this._contextStale },
+      entityCount:      getAllEntities().length,
+      capabilities: {
+        s1: { name: 'citizen-voice',           status: 'active' },
+        s2: { name: 'service-friction',        status: 'active' },
+        s3: { name: 'institutional-readiness', status: 'active' },
+        s4: { name: 'policy-advisor',          status: 'stub'   },
+        s5: { name: 'reform-initiative',       status: 'stub'   },
+        s6: { name: 'morning-brief',           status: 'active' },
+        s7: { name: 'cos-package',             status: 'stub'   },
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // shutdown()
+  // -------------------------------------------------------------------------
+
+  shutdown() {
+    if (this._scheduleTimer) clearTimeout(this._scheduleTimer);
+    this.removeAllListeners();
+    signalStore.close();
+    memory.close();
+    console.log('[MINERVA] Shutdown complete.');
+  }
 }
 
-/**
- * Processes a raw signal through the full foundation pipeline and persists it.
- *
- * @param {{
- *   source: string,
- *   raw_text: string,
- *   language?: 'ar'|'en',
- *   capability_tag?: string,
- *   credibility_score?: number
- * }} signal
- * @returns {Promise<{
- *   signal_id: string,
- *   nlp: object,
- *   confidence: number,
- *   guardrail: object
- * }>}
- */
-async function dispatch(signal) {
-  // 1. Detect language and run bilingual NLP
-  const targetLang = signal.language === 'ar' ? 'en' : 'ar';
-  const nlp = await pipeline.processText(signal.raw_text, targetLang);
+// ---------------------------------------------------------------------------
+// Singleton export
+// ---------------------------------------------------------------------------
 
-  const detectedLanguage = nlp.detectedLang || signal.language || 'en';
+const instance = new MINERVA();
 
-  // 2. Score confidence
-  const confidence = scoreConfidence({
-    entities: nlp.entities,
-    themes: nlp.themes,
-    sources: signal.source ? [signal.source] : [],
-    raw_text: signal.raw_text,
-    translation: nlp.translation,
-  });
+module.exports = instance;
+module.exports.MINERVA = MINERVA;
 
-  // 3. Apply guardrails
-  const guardrail = applyGuardrails({
-    text: nlp.translation || signal.raw_text,
-    confidence,
-  });
-
-  // 4. Persist to signal store
-  const signal_id = signalStore.insertSignal({
-    source:           signal.source,
-    raw_text:         signal.raw_text,
-    language:         detectedLanguage,
-    credibility_score: signal.credibility_score ?? confidence,
-    capability_tag:   signal.capability_tag || 'general',
-  });
-
-  // 5. Route to capability agents via message bus
-  router.publish(signal.capability_tag || 'general', {
-    type: 'SIGNAL_PROCESSED',
-    from: 'orchestrator',
-    payload: { signal_id, nlp, confidence, guardrail },
-  });
-
-  return { signal_id, nlp, confidence, guardrail };
-}
-
-/**
- * Graceful shutdown — closes database connections.
- */
-function shutdown() {
-  console.log('[MINERVA] Shutting down orchestrator...');
-  signalStore.close();
-  memory.close();
-  console.log('[MINERVA] Shutdown complete.');
-}
-
-module.exports = { init, dispatch, shutdown };

@@ -216,4 +216,36 @@ function getBySector(sector) {
   return ENTITIES.filter((e) => e.sector === sector);
 }
 
-module.exports = { ENTITIES, getAll, getById, getBySector };
+/**
+ * Merges new Reform Genome axis scores into an entity's reformGenome in-place.
+ * Only keys present in the patch object are updated; missing keys are left as-is.
+ * All values are clamped to [0, 100] and rounded to 2 decimal places.
+ *
+ * @param {string} id  - Entity id (e.g. 'JO-MOF')
+ * @param {{
+ *   governance?: number,
+ *   talent?: number,
+ *   leadershipSpeed?: number,
+ *   executionDiscipline?: number
+ * }} scores
+ * @returns {Object}  The updated entity object
+ * @throws {Error}    If the entity id is not found
+ */
+function updateReformGenome(id, scores) {
+  const entity = ENTITIES.find((e) => e.id === id);
+  if (!entity) {
+    throw new Error(`entityRegistry.updateReformGenome: unknown entity id "${id}"`);
+  }
+
+  const AXES = ['governance', 'talent', 'leadershipSpeed', 'executionDiscipline'];
+  for (const axis of AXES) {
+    if (axis in scores && typeof scores[axis] === 'number') {
+      entity.reformGenome[axis] =
+        Math.round(Math.min(Math.max(scores[axis], 0), 100) * 100) / 100;
+    }
+  }
+
+  return entity;
+}
+
+module.exports = { ENTITIES, getAll, getById, getBySector, updateReformGenome };

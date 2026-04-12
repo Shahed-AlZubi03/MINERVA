@@ -257,7 +257,7 @@ function buildCapabilityAgent(config) {
 
     // 4f. Route flagged items to human review queue instead of returning
     if (isFlagged) {
-      reviewQueue.push({
+      const reviewQueueId = reviewQueue.push({
         reason:          flagReason,
         capabilityName:  config.name,
         inputData,
@@ -270,11 +270,12 @@ function buildCapabilityAgent(config) {
       });
 
       return {
-        en:         '',
-        ar:         '',
+        en:             '',
+        ar:             '',
         confidence,
-        flagged:    true,
-        outputs:    synthesisOutput,
+        flagged:        true,
+        reviewQueueId,
+        outputs:        synthesisOutput,
       };
     }
 
