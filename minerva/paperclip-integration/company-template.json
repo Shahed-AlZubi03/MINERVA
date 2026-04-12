@@ -1,0 +1,117 @@
+{
+  "company": {
+    "name": "MINERVA",
+    "mission": "Intelligence system for the Minister of Public Sector Development of Jordan",
+    "goals": [
+      "Generate morning brief by 7:00 AM daily",
+      "Surface citizen complaints within 24 hours as ministerial action items",
+      "Maintain Reform Genome scores for all 15 government entities",
+      "Track all cross-ministry blockers in real time"
+    ]
+  },
+  "agents": [
+    {
+      "name": "Chief of Staff",
+      "role": "CEO",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/cos",
+      "heartbeatInterval": 3600,
+      "budget": { "monthlyTokenLimit": 500000 },
+      "description": "Converts ministerial priorities into structured tasks, tracks commitments, preps meetings. Calls getDailyPackage() for the full daily brief or createTask() when a task payload is provided."
+    },
+    {
+      "name": "Executive Radar",
+      "role": "Intelligence Director",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/radar",
+      "heartbeatInterval": 3600,
+      "budget": { "monthlyTokenLimit": 400000 },
+      "description": "Synthesises citizen, friction, readiness and coordination data into a single executive brief. Primary source for the morning brief delivered at 07:00 Amman time."
+    },
+    {
+      "name": "Citizen Voice",
+      "role": "Field Analyst",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/citizen",
+      "heartbeatInterval": 1800,
+      "budget": { "monthlyTokenLimit": 300000 },
+      "description": "Processes batches of citizen complaints in Arabic and English. Detects sentiment, themes, and entities. Persists to the signal store. Feeds downstream friction and policy agents."
+    },
+    {
+      "name": "Service Friction",
+      "role": "Service Analyst",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/friction",
+      "heartbeatInterval": 3600,
+      "budget": { "monthlyTokenLimit": 200000 },
+      "description": "Detects friction patterns across government service delivery. Scores friction severity and recommends priority interventions. Accepts fresh S1 output or retrieves the latest cached report."
+    },
+    {
+      "name": "Readiness Analyzer",
+      "role": "Reform Strategist",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/readiness",
+      "heartbeatInterval": 7200,
+      "budget": { "monthlyTokenLimit": 300000 },
+      "description": "Scores all 15 Jordanian government entities on four Reform Genome axes: governance, talent, leadership speed, and execution discipline. Updates entity scores in real time."
+    },
+    {
+      "name": "Policy Assistant",
+      "role": "Policy Advisor",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/policy",
+      "heartbeatInterval": 3600,
+      "budget": { "monthlyTokenLimit": 400000 },
+      "description": "Evaluates policy proposals with risk assessment and impact scoring. In shadow mode (context.mode='shadow') simulates the Minister's decision — current option, alternative, and recommendation."
+    },
+    {
+      "name": "Coordination Engine",
+      "role": "Coordination Manager",
+      "adapter": "http_agent",
+      "endpoint": "http://localhost:3200/agents/coordination",
+      "heartbeatInterval": 3600,
+      "budget": { "monthlyTokenLimit": 200000 },
+      "description": "Tracks cross-ministry reform initiatives. Identifies blockers, circular dependencies, and orphaned items. Accepts a live initiatives list or returns the latest cached coordination report."
+    }
+  ],
+  "projects": [
+    {
+      "title": "Morning Brief",
+      "goal": "Generate morning brief by 7:00 AM daily",
+      "owner": "Executive Radar",
+      "trigger": "scheduled",
+      "schedule": "0 4 * * *",
+      "notes": "Runs at 04:00 UTC (07:00 Amman). Calls POST /agents/radar with task='Generate morning brief'."
+    },
+    {
+      "title": "Citizen Signal Processing",
+      "goal": "Surface citizen complaints within 24 hours as ministerial action items",
+      "owner": "Citizen Voice",
+      "trigger": "on_signal",
+      "notes": "Passes context.signals array to POST /agents/citizen. Downstream friction and policy agents consume the result."
+    },
+    {
+      "title": "Shadow Minister Simulations",
+      "goal": "Evaluate all active policy options before ministerial decision",
+      "owner": "Policy Assistant",
+      "trigger": "on_task",
+      "notes": "Set context.mode='shadow' in payload to activate Shadow Minister mode."
+    },
+    {
+      "title": "Reform Genome Refresh",
+      "goal": "Maintain accurate readiness scores for all 15 government entities",
+      "owner": "Readiness Analyzer",
+      "trigger": "scheduled",
+      "schedule": "0 3 * * 1",
+      "notes": "Weekly refresh every Monday at 03:00 UTC. Can be triggered ad-hoc with context.entityId for a single entity."
+    },
+    {
+      "title": "Cross-Ministry Blocker Sweep",
+      "goal": "Track all cross-ministry blockers in real time",
+      "owner": "Coordination Engine",
+      "trigger": "scheduled",
+      "schedule": "0 5 * * *",
+      "notes": "Daily sweep at 05:00 UTC. Emits escalation events for blockers older than 7 days."
+    }
+  ]
+}
