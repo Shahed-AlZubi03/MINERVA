@@ -1,0 +1,6 @@
+# capabilities/
+#
+# This directory is intentionally empty at this stage.
+# Domain capability agents (governance, security, diplomacy, etc.)
+# will be added in later sprints and registered with the orchestrator
+# via taskRouter.register(capabilityTag, handlerFn).
