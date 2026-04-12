@@ -19,13 +19,15 @@ const reviewQueue   = require('./humanReviewQueue');
 const { getAll: getAllEntities } = require('../foundation/entityRegistry');
 
 // Capabilities
-const s1 = require('../capabilities/s1-citizen-voice/index');
-const s2 = require('../capabilities/s2-service-friction/index');
-const s3 = require('../capabilities/s3-readiness/index');
-const s4 = require('../capabilities/s4-policy/index');
-const s5 = require('../capabilities/s5-reform/index');
-const s6 = require('../capabilities/s6-morning-brief/index');
-const s7 = require('../capabilities/s7-cos-package/index');
+const s1   = require('../capabilities/s1-citizen-voice/index');
+const s2   = require('../capabilities/s2-service-friction/index');
+const s3   = require('../capabilities/s3-readiness/index');
+const s4   = require('../capabilities/s4-policy/index');
+const s5c  = require('../capabilities/s5-coordination/index');   // production S5
+const s5   = require('../capabilities/s5-reform/index');          // reform stub (kept for signal routing)
+const s6r  = require('../capabilities/s6-radar/index');           // AI-driven executive radar
+const s6   = require('../capabilities/s6-morning-brief/index');   // fallback brief renderer
+const s7   = require('../capabilities/s7-cos-package/index');
 
 // ---------------------------------------------------------------------------
 // Routing table: signal.type → handler
@@ -92,6 +94,7 @@ class MINERVA extends EventEmitter {
       'readiness:complete',
       'policy:complete',
       'reform:complete',
+      'coordination:complete',
     ]) {
       this.on(evt, () => {
         this._contextStale.s6 = true;
@@ -187,13 +190,15 @@ class MINERVA extends EventEmitter {
 
     // Capability export checks
     const checks = [
-      ['S1', () => typeof s1.processSignalBatch    === 'function'],
-      ['S2', () => typeof s2.analyzeFriction        === 'function'],
-      ['S3', () => typeof s3.scoreEntity            === 'function'],
-      ['S4', () => typeof s4.shadowMinister         === 'function'],
-      ['S5', () => typeof s5.processReformInitiative === 'function'],
-      ['S6', () => typeof s6.generateMorningBrief   === 'function'],
-      ['S7', () => typeof s7.getDailyPackage        === 'function'],
+      ['S1',         () => typeof s1.processSignalBatch           === 'function'],
+      ['S2',         () => typeof s2.analyzeFriction              === 'function'],
+      ['S3',         () => typeof s3.scoreEntity                  === 'function'],
+      ['S4',         () => typeof s4.shadowMinister               === 'function'],
+      ['S5-reform',  () => typeof s5.processReformInitiative      === 'function'],
+      ['S5-coord',   () => typeof s5c.getCoordinationStatus       === 'function'],
+      ['S6-brief',   () => typeof s6.generateMorningBrief         === 'function'],
+      ['S6-radar',   () => typeof s6r.generateMorningBrief        === 'function'],
+      ['S7',         () => typeof s7.getDailyPackage              === 'function'],
     ];
 
     for (const [name, check] of checks) {
@@ -295,42 +300,49 @@ class MINERVA extends EventEmitter {
   async morningBrief() {
     console.log('[MINERVA] Generating morning brief...');
 
-    let citizenVoice = null, serviceFriction = null, readiness = null;
-
+    // Primary path: S6 Radar (AI-driven, pulls all 5 systems internally)
+    let brief = null;
     try {
-      citizenVoice = await s1.getLatestBrief();
-      if (citizenVoice && !citizenVoice.flagged) {
-        this.emit('citizen-voice:complete', citizenVoice);
+      const radarResult = await s6r.generateMorningBrief();
+      if (radarResult && !radarResult.flagged) {
+        brief = radarResult;
+        this.emit('radar:complete', radarResult);
+      } else if (radarResult?.flagged) {
+        const pr = this._pendingReview(radarResult);
+        return pr;
       }
     } catch (err) {
-      console.warn('[MINERVA] morningBrief: S1 unavailable —', err.message);
+      console.warn('[MINERVA] morningBrief: S6 Radar unavailable — falling back to brief renderer:', err.message);
     }
 
-    // S2 is driven by the bus: the 'citizen-voice:complete' event above will
-    // trigger S2 automatically. For the brief we also fetch S2 directly so
-    // we have it synchronously within this call.
-    try {
-      if (citizenVoice && !citizenVoice.flagged) {
-        serviceFriction = await s2.analyzeFriction(citizenVoice);
-        if (serviceFriction && !serviceFriction.flagged) {
-          this.emit('service-friction:complete', serviceFriction);
+    // Fallback path: classic brief renderer (S1+S2+S3 only, no API call)
+    if (!brief) {
+      let citizenVoice = null, serviceFriction = null, readiness = null;
+      try {
+        citizenVoice = await s1.getLatestBrief();
+        if (citizenVoice && !citizenVoice.flagged) this.emit('citizen-voice:complete', citizenVoice);
+      } catch (err) { console.warn('[MINERVA] morningBrief fallback: S1 —', err.message); }
+
+      try {
+        if (citizenVoice && !citizenVoice.flagged) {
+          serviceFriction = await s2.analyzeFriction(citizenVoice);
+          if (serviceFriction && !serviceFriction.flagged) this.emit('service-friction:complete', serviceFriction);
         }
-      }
-    } catch (err) {
-      console.warn('[MINERVA] morningBrief: S2 unavailable —', err.message);
+      } catch (err) { console.warn('[MINERVA] morningBrief fallback: S2 —', err.message); }
+
+      try {
+        readiness = await s3.getReadinessReport();
+        if (readiness && !readiness.flagged) this.emit('readiness:complete', readiness);
+      } catch (err) { console.warn('[MINERVA] morningBrief fallback: S3 —', err.message); }
+
+      brief = s6.generateMorningBrief({ citizenVoice, serviceFriction, readiness });
     }
 
+    // Coordination pulse — runs independently, emits its own event
     try {
-      readiness = await s3.getReadinessReport();
-      if (readiness && !readiness.flagged) {
-        this.emit('readiness:complete', readiness);
-      }
-    } catch (err) {
-      console.warn('[MINERVA] morningBrief: S3 unavailable —', err.message);
-    }
-
-    // Generate brief via S6 (pure composition — no API call)
-    const brief = s6.generateMorningBrief({ citizenVoice, serviceFriction, readiness });
+      const coordination = await s5c.getLatestCoordinationReport();
+      if (coordination && !coordination.flagged) this.emit('coordination:complete', coordination);
+    } catch (err) { console.warn('[MINERVA] morningBrief: S5 Coordination —', err.message); }
 
     // Assemble COS package via S7 (stub)
     const cosPackage = await s7.getDailyPackage(brief);
@@ -418,13 +430,15 @@ class MINERVA extends EventEmitter {
       contextStale:     { ...this._contextStale },
       entityCount:      getAllEntities().length,
       capabilities: {
-        s1: { name: 'citizen-voice',           status: 'active' },
-        s2: { name: 'service-friction',        status: 'active' },
-        s3: { name: 'institutional-readiness', status: 'active' },
-        s4: { name: 'policy-advisor',          status: 'active'  },
-        s5: { name: 'reform-initiative',       status: 'stub'   },
-        s6: { name: 'morning-brief',           status: 'active' },
-        s7: { name: 'cos-package',             status: 'stub'   },
+        s1:    { name: 'citizen-voice',              status: 'active' },
+        s2:    { name: 'service-friction',           status: 'active' },
+        s3:    { name: 'institutional-readiness',    status: 'active' },
+        s4:    { name: 'policy-advisor',             status: 'active' },
+        s5c:   { name: 'cross-entity-coordination',  status: 'active' },
+        s5:    { name: 'reform-initiative',          status: 'stub'   },
+        s6r:   { name: 'executive-radar',            status: 'active' },
+        s6:    { name: 'morning-brief',              status: 'active' },
+        s7:    { name: 'cos-package',                status: 'stub'   },
       },
     };
   }
