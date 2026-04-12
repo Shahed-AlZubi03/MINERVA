@@ -27,7 +27,7 @@ const s5c  = require('../capabilities/s5-coordination/index');   // production S
 const s5   = require('../capabilities/s5-reform/index');          // reform stub (kept for signal routing)
 const s6r  = require('../capabilities/s6-radar/index');           // AI-driven executive radar
 const s6   = require('../capabilities/s6-morning-brief/index');   // fallback brief renderer
-const s7   = require('../capabilities/s7-cos-package/index');
+const s7   = require('../capabilities/s7-cos/index');
 
 // ---------------------------------------------------------------------------
 // Routing table: signal.type → handler
@@ -275,7 +275,15 @@ class MINERVA extends EventEmitter {
       }
 
       case 'manual-task': {
-        result = await s7.processManualTask(signal);
+        result = s7.createTask({
+          title:            signal.rawText || signal.title || 'Untitled task',
+          type:             signal.taskType || 'follow-up',
+          priority:         signal.priority  || 3,
+          ownerEntity:      signal.ownerEntity || null,
+          dueDate:          signal.dueDate    || null,
+          sourceCapability: 'manual',
+          context:          signal.context   || '',
+        });
         if (result && result.taskId) this._openTaskIds.add(result.taskId);
         break;
       }
@@ -344,8 +352,8 @@ class MINERVA extends EventEmitter {
       if (coordination && !coordination.flagged) this.emit('coordination:complete', coordination);
     } catch (err) { console.warn('[MINERVA] morningBrief: S5 Coordination —', err.message); }
 
-    // Assemble COS package via S7 (stub)
-    const cosPackage = await s7.getDailyPackage(brief);
+    // Assemble COS package via S7
+    const cosPackage = await s7.getDailyPackage();
 
     // Record timestamp in memory
     const timestamp = new Date().toISOString();
