@@ -421,7 +421,7 @@ class MINERVA extends EventEmitter {
         s1: { name: 'citizen-voice',           status: 'active' },
         s2: { name: 'service-friction',        status: 'active' },
         s3: { name: 'institutional-readiness', status: 'active' },
-        s4: { name: 'policy-advisor',          status: 'stub'   },
+        s4: { name: 'policy-advisor',          status: 'active'  },
         s5: { name: 'reform-initiative',       status: 'stub'   },
         s6: { name: 'morning-brief',           status: 'active' },
         s7: { name: 'cos-package',             status: 'stub'   },
