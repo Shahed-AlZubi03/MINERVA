@@ -38,6 +38,7 @@ const { generateMorningBrief }                       = require('../capabilities/
 const { getDailyPackage, createTask, getOpenTasks }  = require('../capabilities/s7-cos/index');
 const reviewQueue                                    = require('../orchestrator/humanReviewQueue');
 const memory                                         = require('../orchestrator/memoryManager');
+const { startScheduler }                             = require('./scheduler');
 
 // ── Constants ────────────────────────────────────────────────────────────────
 const PORT       = 3200;
@@ -302,4 +303,5 @@ app.listen(PORT, () => {
   const agents = ['cos', 'radar', 'citizen', 'friction', 'readiness', 'policy', 'coordination'];
   agents.forEach((a) => console.log(`  POST http://localhost:${PORT}/agents/${a}`));
   console.log(`   GET http://localhost:${PORT}/health`);
+  startScheduler();
 });
